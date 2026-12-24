@@ -1,134 +1,92 @@
-"""
-Stradivarius stok takip: beden stoğa girince telefona bildirim atar (ntfy).
-Ek paket gerekmez, Python 3.8+ yeterli.
+name: Bot stok takip
 
-  python stok_takip.py --test   -> telefona deneme bildirimi
-  python stok_takip.py --once   -> stoğa bir kez bakar
-  python stok_takip.py          -> sürekli takip eder (durdurmak için Ctrl+C)
-"""
-import json
-import random
-import sys
-import time
-import urllib.request
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"   # yaklaşık 5 dakikada bir
+  workflow_dispatch:            # elle çalıştırınca telefona deneme bildirimi de gider
 
-# ---------------- AYARLAR ----------------
-# ntfy uygulamasında abone olacağın kanal adı. Kanal herkese açıktır:
-# adı sadece arkadaşlarınla paylaş.
-NTFY_KANAL = "bot-stok-497ebfcb02"
+permissions:
+  contents: write
 
-KONTROL_DAKIKA = 5  # çok düşürme, site seni engelleyebilir
+concurrency:
+  group: stok-takip
 
-URUNLER = [
-    {
-        "ad": "Deri çoraplı taytlı düz botlar (Bej)",
-        "url": "https://www.stradivarius.com/tr/deri-corapl%C4%B1-taytl%C4%B1-duz-botlar-l19600870",
-        "urun_id": 511320886,
-        # Takip edilecek bedenler. Diğerleri:
-        # 35: 511320893, 36: 511320891, 37: 511320892, 38: 511320889,
-        # 39: 511320890, 41: 511320888
-        "bedenler": {"40": 511320887},
-    },
-]
-# -----------------------------------------
+jobs:
+  kontrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
 
-STOK_URL = (
-    "https://www.stradivarius.com/itxrest/2/catalog/store/54009571/50331068"
-    "/product/{}/stock?languageId=-43&appId=1"
-)
-NTFY_URL = "https://ntfy.sh"
+      - name: Stoğa bak
+        shell: python
+        env:
+          NTFY_KANAL: ${{ secrets.NTFY_KANAL }}
+          ELLE: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          import json, os, sys, time, urllib.request
 
+          AD = "Deri çoraplı taytlı düz botlar (Bej)"
+          LINK = "https://www.stradivarius.com/tr/deri-corapl%C4%B1-taytl%C4%B1-duz-botlar-l19600870"
+          BEDEN, BEDEN_ID = "40", 511320887
+          STOK = ("https://www.stradivarius.com/itxrest/2/catalog/store/54009571/50331068"
+                  "/product/511320886/stock?languageId=-43&appId=1")
+          NTFY = "https://ntfy.sh"
+          DOSYA = "durum.txt"
 
-def log(mesaj):
-    print(time.strftime("[%d.%m %H:%M:%S]"), mesaj, flush=True)
+          kanal = os.environ.get("NTFY_KANAL", "").strip()
+          if not kanal:
+              sys.exit("HATA: NTFY_KANAL secret'ı eklenmemiş.")
 
+          def bildir(baslik, mesaj, oncelik):
+              veri = {"topic": kanal, "title": baslik, "message": mesaj,
+                      "click": LINK, "priority": oncelik}
+              istek = urllib.request.Request(NTFY, data=json.dumps(veri).encode(),
+                                             headers={"Content-Type": "application/json"})
+              urllib.request.urlopen(istek, timeout=30).close()
 
-def stok_getir(urun_id):
-    """{beden_id: stok_durumu} döndürür."""
-    istek = urllib.request.Request(
-        STOK_URL.format(urun_id),
-        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-    )
-    with urllib.request.urlopen(istek, timeout=30) as cevap:
-        veri = json.load(cevap)
-    sonuc = {}
-    for urun in veri["stocks"]:
-        for beden in urun["stocks"]:
-            sonuc[beden["id"]] = beden["availability"]
-    return sonuc
+          def stok_oku():
+              istek = urllib.request.Request(STOK, headers={
+                  "User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+              with urllib.request.urlopen(istek, timeout=30) as cevap:
+                  veri = json.load(cevap)
+              for urun in veri["stocks"]:
+                  for b in urun["stocks"]:
+                      if b["id"] == BEDEN_ID:
+                          return b["availability"]
+              raise ValueError("beden listede yok, ürün kalkmış olabilir")
 
+          for deneme in range(3):
+              try:
+                  durum = stok_oku()
+                  break
+              except Exception as hata:
+                  print("Stok okunamadı:", hata, flush=True)
+                  if deneme < 2:
+                      time.sleep(10)
+          else:
+              sys.exit("HATA: Stok 3 denemede de okunamadı.")
 
-def bildirim_gonder(baslik, mesaj, link):
-    govde = {
-        "topic": NTFY_KANAL,
-        "title": baslik,
-        "message": mesaj,
-        "click": link,
-        "priority": 5,
-        "tags": ["boot"],
-    }
-    istek = urllib.request.Request(
-        NTFY_URL,
-        data=json.dumps(govde).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    urllib.request.urlopen(istek, timeout=30).close()
+          simdi = "tukendi" if durum == "out_of_stock" else "stokta"
+          onceki = open(DOSYA).read().strip() if os.path.exists(DOSYA) else "tukendi"
+          print(f"{BEDEN} numara: {simdi}")
 
+          if simdi == "stokta" and onceki != "stokta":
+              bildir(f"{BEDEN} numara stokta!", f"{AD} geldi. Almak için dokun.", 5)
+              print("Bildirim gönderildi")
+          elif os.environ.get("ELLE") == "true":
+              bildir("Deneme", f"GitHub takibi çalışıyor. {BEDEN} numara şu an: {simdi}", 3)
+              print("Deneme bildirimi gönderildi")
 
-def kontrol_et(onceki):
-    """Bütün ürünlere bakar; tükenmişken stoğa giren beden için bildirim atar."""
-    for urun in URUNLER:
-        try:
-            stoklar = stok_getir(urun["urun_id"])
-        except Exception as hata:
-            log(f"Stok okunamadı ({urun['ad']}): {hata}")
-            continue
+          with open(DOSYA, "w") as f:
+              f.write(simdi + "\n")
 
-        for beden, beden_id in urun["bedenler"].items():
-            durum = stoklar.get(beden_id)
-            if durum is None:
-                log(f"{urun['ad']} {beden}: beden listede yok, ürün kalkmış olabilir")
-                continue
-            var = durum != "out_of_stock"
-            log(f"{urun['ad']} {beden}: {'STOKTA' if var else 'tükendi'}")
-
-            if var and not onceki.get(beden_id):
-                try:
-                    bildirim_gonder(
-                        f"{beden} numara stokta!",
-                        f"{urun['ad']} geldi. Almak için dokun.",
-                        urun["url"],
-                    )
-                except Exception as hata:
-                    # Durumu kaydetmiyoruz; sonraki turda tekrar denenecek.
-                    log(f"Bildirim gönderilemedi: {hata}")
-                    continue
-                log("Bildirim gönderildi")
-            onceki[beden_id] = var
-
-
-def main():
-    if NTFY_KANAL == "BURAYI-DEGISTIR":
-        sys.exit("Önce dosyanın başındaki NTFY_KANAL adını değiştir.")
-
-    if "--test" in sys.argv:
-        bildirim_gonder("Deneme", "Bildirimler çalışıyor!", URUNLER[0]["url"])
-        log("Deneme bildirimi gönderildi")
-        return
-
-    onceki = {}
-    if "--once" in sys.argv:
-        kontrol_et(onceki)
-        return
-
-    log(f"Takip başladı, {KONTROL_DAKIKA} dakikada bir bakılacak")
-    while True:
-        kontrol_et(onceki)
-        time.sleep(KONTROL_DAKIKA * 60 + random.randint(0, 30))
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        log("Durduruldu")
+      - name: Durumu kaydet
+        run: |
+          git add durum.txt
+          if ! git diff --cached --quiet; then
+            git config user.name "stok-takip"
+            git config user.email "stok-takip@users.noreply.github.com"
+            git commit -m "Stok durumu: $(cat durum.txt)"
+            git push
+          fi
